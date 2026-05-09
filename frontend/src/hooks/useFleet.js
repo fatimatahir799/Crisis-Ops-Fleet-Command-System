@@ -67,6 +67,8 @@ export default function useFleet() {
     const onInitAlerts    = (data) => setAlerts(Array.isArray(data) ? data.slice(0, 200) : [])
     const onAlertAck      = ({ alertId }) =>
       setAlerts(prev => prev.map(a => a.id === alertId ? { ...a, acknowledged: true } : a))
+    const onAlertUpdate   = ({ id, ...updates }) =>
+      setAlerts(prev => prev.map(a => a.id === id ? { ...a, ...updates, aiPending: false } : a))
     const onDirResponse   = (data) => setDirectiveResponse(data)
     const onWeatherUpd    = (data) => setWeatherGrid(Array.isArray(data) ? data : [])
     const onWeatherStat   = (data) => setWeatherOk(data.ok)
@@ -80,6 +82,7 @@ export default function useFleet() {
     socket.on('alert',               onAlert)
     socket.on('initial_alerts',      onInitAlerts)
     socket.on('alert_acknowledged',  onAlertAck)
+    socket.on('alert_update',         onAlertUpdate)
     socket.on('directive_response',  onDirResponse)
     socket.on('weather_update',      onWeatherUpd)
     socket.on('weather_status',      onWeatherStat)
@@ -94,6 +97,7 @@ export default function useFleet() {
       socket.off('alert',              onAlert)
       socket.off('initial_alerts',     onInitAlerts)
       socket.off('alert_acknowledged', onAlertAck)
+      socket.off('alert_update',         onAlertUpdate)
       socket.off('directive_response', onDirResponse)
       socket.off('weather_update',     onWeatherUpd)
       socket.off('weather_status',     onWeatherStat)

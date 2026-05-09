@@ -3,12 +3,19 @@ import { createServer } from 'http'
 import { Server } from 'socket.io'
 import cors from 'cors'
 import { config } from 'dotenv'
+import { fileURLToPath } from 'url'
 import { startSimulator, getFleetState, addZone, removeZone, issueDirective } from './simulator.js'
 import { parseDistressMessage, getFleetAdvisorSuggestion } from './ai.js'
 import { getHistory } from './playback.js'
 import { getWeatherGrid } from './weather.js'
 
-config()
+// fileURLToPath fixes Windows pathname (/C:/... → C:/...) that dotenv can't resolve
+config({ path: fileURLToPath(new URL('../../.env', import.meta.url)) })
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[FATAL] Unhandled rejection:', reason)
+})
+
 
 const app = express()
 const httpServer = createServer(app)
@@ -99,23 +106,38 @@ io.on('connection', (socket) => {
         ship._distressActive = true
       }
 
-      // FR33: AI extraction
-      distressData = await parseDistressMessage(data.distressMessage || 'Distress — details unavailable')
-
-      const alert = {
-        id: `alert_${Date.now()}_distress`,
+      // Emit immediate alert, then enrich with AI
+      const escalateAlertId = `alert_${Date.now()}_distress`
+      const immediateAlert = {
+        id: escalateAlertId,
         shipId: data.shipId,
         type: 'distress',
-        severity: distressData.severity?.toLowerCase() || 'high',
-        message: distressData.summary,
+        severity: 'high',
+        message: `DISTRESS ESCALATION from ${ship?.name || data.shipId}: ${(data.distressMessage || 'Emergency').slice(0, 80)}`,
         timestamp: Date.now(),
         acknowledged: false,
         predictive: false,
-        distressData,
+        distressData: null,
         originalMessage: data.distressMessage,
+        aiPending: true,
       }
-      state.alerts.unshift(alert)
-      io.emit('alert', alert)
+      state.alerts.unshift(immediateAlert)
+      io.emit('alert', immediateAlert)
+
+      // FR33: AI extraction (async)
+      try {
+        distressData = await parseDistressMessage(data.distressMessage || 'Distress — details unavailable')
+        const existing = state.alerts.find(a => a.id === escalateAlertId)
+        if (existing) {
+          existing.severity = distressData.severity?.toLowerCase() || 'high'
+          existing.message = distressData.summary
+          existing.distressData = distressData
+          existing.aiPending = false
+        }
+        io.emit('alert_update', { id: escalateAlertId, distressData, severity: distressData.severity?.toLowerCase() || 'high', message: distressData.summary })
+      } catch (err) {
+        console.error('[ESCALATE_DISTRESS] AI parse failed:', err.message)
+      }
     }
 
     // FR27: broadcast response to ALL clients
@@ -130,25 +152,44 @@ io.on('connection', (socket) => {
 
   // Spontaneous distress (no directive in progress)
   socket.on('distress_signal', async (data) => {
-    const distressData = await parseDistressMessage(data.message || 'Distress signal')
     const state = getFleetState()
     const ship = state.ships.find(s => s.id === data.shipId || s.shipId === data.shipId)
     if (ship) { ship.status = 'distressed'; ship._distressActive = true }
 
-    const alert = {
-      id: `alert_${Date.now()}_distress`,
+    // Emit an immediate alert so UI shows something right away
+    const immediateAlertId = `alert_${Date.now()}_distress`
+    const immediateAlert = {
+      id: immediateAlertId,
       shipId: data.shipId,
       type: 'distress',
-      severity: distressData.severity?.toLowerCase() || 'high',
-      message: distressData.summary,
+      severity: 'high',
+      message: `DISTRESS SIGNAL from ${ship?.name || data.shipId}: ${(data.message || 'Emergency').slice(0, 80)}`,
       timestamp: Date.now(),
       acknowledged: false,
       predictive: false,
-      distressData,
+      distressData: null,
       originalMessage: data.message,
+      aiPending: true,
     }
-    state.alerts.unshift(alert)
-    io.emit('alert', alert)
+    state.alerts.unshift(immediateAlert)
+    io.emit('alert', immediateAlert)
+
+    // Now process with AI (async — may take a few seconds)
+    try {
+      const distressData = await parseDistressMessage(data.message || 'Distress signal')
+      // Update the alert in-place with AI data
+      const existingAlert = state.alerts.find(a => a.id === immediateAlertId)
+      if (existingAlert) {
+        existingAlert.severity = distressData.severity?.toLowerCase() || 'high'
+        existingAlert.message = distressData.summary
+        existingAlert.distressData = distressData
+        existingAlert.aiPending = false
+      }
+      // Emit updated alert
+      io.emit('alert_update', { id: immediateAlertId, distressData, severity: distressData.severity?.toLowerCase() || 'high', message: distressData.summary })
+    } catch (err) {
+      console.error('[distress_signal] AI parse failed:', err.message)
+    }
   })
 
   // FR31: Alert acknowledgment
@@ -170,12 +211,14 @@ io.on('connection', (socket) => {
   // BR4: AI fleet advisor
   socket.on('request_ai_advice', async () => {
     if (socket.data.role !== 'command') return
+    const state = getFleetState()
     try {
-      const state = getFleetState()
       const suggestion = await getFleetAdvisorSuggestion(state.ships, state.zones, state.alerts)
       socket.emit('ai_advice', suggestion)
     } catch (err) {
       console.error('AI advisor error:', err.message)
+      // always emit so client/test never hangs waiting
+      socket.emit('ai_advice', { suggestions: [{ id: 'err_fallback', type: 'alert', title: 'AI Unavailable', reasoning: err.message, action: 'Retry or check API key', targetShipId: null, priority: 'low' }] })
     }
   })
 
@@ -199,7 +242,12 @@ io.on('connection', (socket) => {
   })
 })
 
-startSimulator(io)
+try {
+  startSimulator(io)
+} catch (err) {
+  console.error('[FATAL] startSimulator crashed:', err)
+  process.exit(1)
+}
 
 // Weather broadcast every 5 minutes
 let weatherOk = true

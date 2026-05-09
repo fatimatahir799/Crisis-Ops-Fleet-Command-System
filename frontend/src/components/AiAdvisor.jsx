@@ -12,7 +12,7 @@ export default function AiAdvisor({ ships, aiAdvice }) {
   const requestAdvice = () => {
     setLoading(true)
     socket.emit('request_ai_advice')
-    setTimeout(() => setLoading(false), 8000)
+    setTimeout(() => setLoading(false), 15000)
   }
 
   const accept = (s) => {

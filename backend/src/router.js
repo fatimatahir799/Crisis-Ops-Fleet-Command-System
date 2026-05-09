@@ -126,8 +126,8 @@ export function findPath(startLat, startLng, destLat, destLng, zones, navigableP
         path.unshift(gridToLatLng(r, c))
         k = cameFrom.get(k)
       }
-      // Thin waypoints - keep every 4th for performance, always keep last
-      const thinned = path.filter((_, i) => i % 4 === 0 || i === path.length - 1)
+      // Thin waypoints - keep every 2nd for smoother movement (was 4th, too jumpy)
+      const thinned = path.filter((_, i) => i % 2 === 0 || i === path.length - 1)
       return thinned.length ? thinned : [{ lat: destLat, lng: destLng }]
     }
 

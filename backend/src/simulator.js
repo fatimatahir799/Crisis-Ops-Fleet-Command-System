@@ -9,8 +9,9 @@ const require = createRequire(import.meta.url)
 const fleetData = require('./fleet.json')
 
 const KNOTS_TO_MS = 0.514444
-// Degrees per second at 1 knot
-const KNOTS_TO_DEG_PER_SEC = KNOTS_TO_MS / 111000
+// Degrees per second at 1 knot — multiplied by 8 so ships visibly move in demo
+// (real-time Hormuz transit is ~6–20 hrs; this condenses it to ~45–90 min)
+const KNOTS_TO_DEG_PER_SEC = (KNOTS_TO_MS / 111000) * 8
 
 const navigableWater = fleetData.navigableWater
 const ports = fleetData.ports
@@ -83,12 +84,11 @@ function pushAlert(alert) {
 }
 
 // ── Fuel feasibility ─────────────────────────────────────────────────────────
-// Fuel burn per second = speed_knots * 0.001 (tons/sec baseline)
-// Time to travel path = path_distance_meters / (speed_knots * KNOTS_TO_MS)
-// Total fuel = burn_rate * time = speed * 0.001 * dist_m / (speed * KNOTS_TO_MS)
-//            = 0.001 / KNOTS_TO_MS * dist_m ≈ 0.001944 * dist_m
-// This is distance-based so speed cancels out correctly.
+// FUEL_PER_METER: base burn rate in tons per meter of real-world distance.
+// Ships consume fuel based on real-world distance regardless of sim speed.
 const FUEL_PER_METER = 0.001 / KNOTS_TO_MS  // ~0.001944 tons/meter
+
+let simStarted = false  // suppress insufficient-fuel alerts during startup route init
 
 function computeFuelFeasibility(ship, path) {
   if (!path || path.length === 0) return
@@ -100,16 +100,16 @@ function computeFuelFeasibility(ship, path) {
     prev = wp
   }
 
-  // Estimate with 10% buffer; weather penalty adds 30% on exposed segments (conservative: 15% average)
+  // 10% buffer for routing detours; weather penalty is separate (runtime burn)
   const estimatedFuel = totalDist * FUEL_PER_METER * 1.1
   const wasInsufficient = ship.insufficientFuel
   ship.insufficientFuel = estimatedFuel > ship.fuel
 
-  // Only alert when transitioning from ok → insufficient, and only once per route
-  if (ship.insufficientFuel && !wasInsufficient && !ship._insuffFuelAlerted) {
+  // Only alert when: transitioning from ok to insufficient, sim already running, not yet alerted
+  if (ship.insufficientFuel && !wasInsufficient && !ship._insuffFuelAlerted && simStarted) {
     ship._insuffFuelAlerted = true
     pushAlert(createAlert(ship.id, 'fuel', 'high',
-      `${ship.name}: may not have enough fuel to reach ${ship.destinationName} (est. needs ${Math.round(estimatedFuel)}t, has ${Math.round(ship.fuel)}t)`))
+      `${ship.name}: insufficient fuel for trip to ${ship.destinationName} — needs ~${Math.round(estimatedFuel)}t, has ${Math.round(ship.fuel)}t (tank: ${Math.round(ship.fuelPct)}%)`))
   }
   // If route changes and now sufficient, reset the alert guard
   if (!ship.insufficientFuel && wasInsufficient) {
@@ -145,27 +145,60 @@ async function addZone(zone) {
   zones.push(zone)
   saveEvent('zone_created', { zoneId: zone.id, name: zone.name })
 
+  // Phase 1: fire all alerts synchronously (no awaits) so ship state is stable
+  const shipsToReroute = []
+  const now = Date.now()
+
   for (const ship of ships) {
     if (ship.status === 'arrived' || ship.status === 'out_of_fuel') continue
 
-    // Ship already inside new zone
     if (pointInPolygon([ship.lat, ship.lng], zone.coordinates)) {
       pushAlert(createAlert(ship.id, 'geofence', 'high',
         `${ship.name} is inside newly created restricted zone: ${zone.name}`))
       ship.status = 'rerouting'
-      await recomputeRoute(ship)
+      shipsToReroute.push(ship)
       continue
     }
 
-    // Zone intersects current path
     const intersects = ship.waypoints.some(wp =>
       pointInPolygon([wp.lat, wp.lng], zone.coordinates)
     )
-    if (intersects) {
+
+    // Heading projection: catches zones close to ship that thinned waypoints skip
+    const stepDeg = ship.speed * KNOTS_TO_DEG_PER_SEC * 180
+    const headingRad = (ship.heading * Math.PI) / 180
+    const futLat = ship.lat + Math.cos(headingRad) * stepDeg
+    const futLng = ship.lng + Math.sin(headingRad) * stepDeg
+    const headingIntoZone = pointInPolygon([futLat, futLng], zone.coordinates)
+
+    if (intersects || headingIntoZone) {
+      // Breach alert fires before reroute — stable ship state here
+      const breachKey = `${ship.id}_${zone.id}`
+      if (!activeBreaches.has(breachKey)) {
+        activeBreaches.add(breachKey)
+        pushAlert(createAlert(ship.id, 'geofence', 'high',
+          `${ship.name} path enters restricted zone: ${zone.name}`))
+        saveEvent('geofence_breach', { shipId: ship.id, zoneId: zone.id })
+      }
+      // Predictive alert — reroute would clear this signal if we waited
+      const predKey = `predict_zone_${ship.id}_${zone.id}`
+      if (!((predictiveAlertCooldown.get(predKey) || 0) > now)) {
+        predictiveAlertCooldown.set(predKey, now + 120000)
+        pushAlert(createAlert(ship.id, 'geofence', 'medium',
+          `PREDICTIVE: ${ship.name} will enter zone "${zone.name}" — rerouting`,
+          { predictive: true }))
+      }
       ship.status = 'rerouting'
-      await recomputeRoute(ship)
+      shipsToReroute.push(ship)
     }
   }
+
+  // Phase 2: reroute after all alerts are pushed (awaits happen here)
+  for (const ship of shipsToReroute) {
+    await recomputeRoute(ship)
+  }
+  // Phase 3: with fresh waypoints, fire predictive alerts for ships not yet rerouted
+  runPredictiveAlerts()
 }
 
 async function removeZone(id) {
@@ -231,7 +264,11 @@ function runPredictiveAlerts() {
       const futLat = ship.lat + Math.cos(headingRad) * stepDeg
       const futLng = ship.lng + Math.sin(headingRad) * stepDeg
 
-      if (pointInPolygon([futLat, futLng], zone.coordinates) &&
+      const headingInto = pointInPolygon([futLat, futLng], zone.coordinates)
+      const waypointInto = ship.waypoints.slice(ship.waypointIndex).some(wp =>
+        pointInPolygon([wp.lat, wp.lng], zone.coordinates))
+
+      if ((headingInto || waypointInto) &&
           !pointInPolygon([ship.lat, ship.lng], zone.coordinates)) {
         predictiveAlertCooldown.set(key, now + 120000)
         const a = createAlert(ship.id, 'geofence', 'medium',
@@ -262,10 +299,15 @@ function startSimulator(ioInstance) {
     ships.forEach(s => {
       if (s.status !== 'stranded') s.status = 'normal'
     })
+    simStarted = true  // Now allow insufficient-fuel alerts
+    runPredictiveAlerts()   // catch zone-route conflicts now that waypoints exist
     console.log('[Sim] All routes initialized')
+  }).catch(err => {
+    console.error('[Sim] route init error:', err)
   })
 
   setInterval(async () => {
+    try {
     tickCount++
 
     for (const ship of ships) {
@@ -275,8 +317,9 @@ function startSimulator(ioInstance) {
       ship.weatherPenalty = await isAdverseWeather(ship.lat, ship.lng).catch(() => false)
 
       // Fuel consumption per tick (1 second)
-      // Base burn: speed_knots * 0.001 tons/sec
-      const fuelBurn = ship.speed * 0.001 * (ship.weatherPenalty ? 1.3 : 1.0)
+      // Base burn: speed_knots * 0.001 tons/sec, multiplied by SPEED_MULTIPLIER (8×)
+      // because ships cover 8× real-world distance per sim-second
+      const fuelBurn = ship.speed * 0.001 * 8 * (ship.weatherPenalty ? 1.3 : 1.0)
       ship.fuel = Math.max(0, ship.fuel - fuelBurn)
       ship.fuelPct = ship.maxFuel > 0 ? (ship.fuel / ship.maxFuel) * 100 : 0
 
@@ -337,7 +380,7 @@ function startSimulator(ioInstance) {
             `${ship.name} entered restricted zone: ${breachedZone.name}`))
           saveEvent('geofence_breach', { shipId: ship.id, zoneId: breachedZone.id })
           ship.status = 'rerouting'
-          recomputeRoute(ship)
+          recomputeRoute(ship).catch(e => console.error('[Sim] recomputeRoute error:', e.message))
         }
       } else {
         for (const key of [...activeBreaches]) {
@@ -362,6 +405,9 @@ function startSimulator(ioInstance) {
     if (tickCount % 30 === 0) saveSnapshot(ships, zones)
 
     io.emit('fleet_update', ships)
+    } catch (err) {
+      console.error('[Sim] tick error:', err)
+    }
   }, 1000)
 }
 

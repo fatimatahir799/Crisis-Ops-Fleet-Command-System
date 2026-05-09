@@ -7,7 +7,7 @@ const socket = io(BACKEND_URL, {
   reconnection: true,
   reconnectionDelay: 1000,
   reconnectionAttempts: Infinity,
-  transports: ['websocket'],
+  transports: ['websocket', 'polling'],
 })
 
 socket.on('connect', () => console.log('[Socket] connected:', socket.id))

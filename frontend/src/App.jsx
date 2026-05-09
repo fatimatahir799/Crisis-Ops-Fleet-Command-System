@@ -102,6 +102,14 @@ export default function App() {
     setShowAiAdvisor(false)
   }
 
+  // Re-join after socket reconnect so server restores role/shipId
+  useEffect(() => {
+    if (!session) return
+    const rejoin = () => socket.emit('join', { role: session.role, shipId: session.shipId })
+    socket.on('connect', rejoin)
+    return () => socket.off('connect', rejoin)
+  }, [session])
+
   // Callback for PlaybackBar to push interpolated ships
   const handlePlaybackShipsChange = useCallback((ships) => {
     setPlaybackShips(ships)

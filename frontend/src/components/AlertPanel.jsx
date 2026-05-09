@@ -132,6 +132,13 @@ export default function AlertPanel({ alerts, role }) {
               )}
               <div className="text-xs leading-tight" style={{ color: '#94a3b8' }}>{alert.message}</div>
 
+              {/* AI pending indicator */}
+              {alert.aiPending && (
+                <div className="mt-1 text-xs italic" style={{ color: '#7c3aed' }}>
+                  ⏳ AI analyzing message...
+                </div>
+              )}
+
               {/* FR35: Show distress structured data */}
               {alert.distressData && (
                 <div className="mt-2 p-2 rounded text-xs space-y-0.5"
