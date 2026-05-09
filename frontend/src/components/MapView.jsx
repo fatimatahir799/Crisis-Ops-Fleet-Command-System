@@ -37,6 +37,8 @@ export default function MapView({ role, onShipSelect, selectedShip, showWeather,
   const drawBtn        = useRef(null)
   const onSelectRef    = useRef(onShipSelect)
   const shipsRef       = useRef([])
+  // Track which marker is "hovered" to show tooltip
+  const hoveredId      = useRef(null)
 
   useEffect(() => { onSelectRef.current = onShipSelect }, [onShipSelect])
 
@@ -54,7 +56,7 @@ export default function MapView({ role, onShipSelect, selectedShip, showWeather,
     waypointLayer.current = L.layerGroup().addTo(map)
     weatherLayer.current  = L.layerGroup().addTo(map)
 
-    // FR18: Zone drawing for Command only
+    // Zone drawing for Command only
     if (role === 'command') {
       const DrawCtrl = L.Control.extend({
         options: { position: 'topright' },
@@ -110,11 +112,18 @@ export default function MapView({ role, onShipSelect, selectedShip, showWeather,
       })
     }
 
+    // Click on map background clears selection
+    map.on('click', () => {
+      if (!isDrawing.current) {
+        onSelectRef.current(null)
+      }
+    })
+
     mapInst.current = map
     return () => { map.remove(); mapInst.current = null; markers.current = {} }
   }, [role])
 
-  // Update ship markers (runs every animation frame)
+  // Update ship markers
   useEffect(() => {
     const map = mapInst.current; if (!map) return
     shipsRef.current = interpolatedShips
@@ -130,26 +139,66 @@ export default function MapView({ role, onShipSelect, selectedShip, showWeather,
       const isCaptainShip = captainShipId && id === captainShipId
       const isSelected    = selectedShip?.id === id
 
+      const tooltipContent =
+        `<b style="color:${STATUS_COLORS[ship.status]||'#00ffff'}">${ship.name}</b>` +
+        `<br/><span style="color:#94a3b8;font-size:10px">${(ship.status||'').toUpperCase()} · ${Number(ship.speed||0).toFixed(1)}kn · ${Math.round(ship.fuelPct??100)}% fuel</span>` +
+        `<br/><span style="color:#64748b;font-size:9px">Cargo: ${ship.cargo||'—'} | Dest: ${ship.destinationName||'—'}</span>`
+
       if (markers.current[id]) {
         markers.current[id].setLatLng([ship.lat, ship.lng])
         const el = markers.current[id]._icon
         if (el) el.innerHTML = shipSVG(ship.heading || 0, ship.status)
-        markers.current[id].setTooltipContent(
-          `<b style="color:${STATUS_COLORS[ship.status]||'#00ffff'}">${ship.name}</b>
-           <br/><span style="color:#94a3b8;font-size:10px">${(ship.status||'').toUpperCase()} · ${Number(ship.speed||0).toFixed(1)}kn · ${Math.round(ship.fuelPct??100)}% fuel</span>`
-        )
+        markers.current[id].setTooltipContent(tooltipContent)
+
+        // Update tooltip permanence based on selection
+        const tip = markers.current[id].getTooltip()
+        if (tip) {
+          const shouldBePermanent = isSelected || isCaptainShip
+          if (shouldBePermanent !== tip.options.permanent) {
+            markers.current[id].unbindTooltip()
+            markers.current[id].bindTooltip(tooltipContent, {
+              permanent: shouldBePermanent,
+              direction: 'top',
+              className: 'ship-tip',
+              opacity: 0.95,
+            })
+          }
+        }
       } else {
+        const shouldBePermanent = isSelected || isCaptainShip
         const marker = L.marker([ship.lat, ship.lng], { icon: shipIcon(ship.heading||0, ship.status) })
-          .bindTooltip('', { permanent: isCaptainShip || isSelected, direction: 'top', className: 'ship-tip' })
-          .addTo(map)
-          .on('click', () => {
-            const cur = shipsRef.current.find(s => s.id === id)
-            onSelectRef.current(cur || ship)
+          .bindTooltip(tooltipContent, {
+            permanent: shouldBePermanent,
+            direction: 'top',
+            className: 'ship-tip',
+            opacity: 0.95,
           })
-        marker.setTooltipContent(
-          `<b style="color:${STATUS_COLORS[ship.status]||'#00ffff'}">${ship.name}</b>
-           <br/><span style="color:#94a3b8;font-size:10px">${(ship.status||'').toUpperCase()} · ${Number(ship.speed||0).toFixed(1)}kn · ${Math.round(ship.fuelPct??100)}% fuel</span>`
-        )
+          .addTo(map)
+
+        // Click: select ship (stop map click propagation)
+        marker.on('click', (e) => {
+          L.DomEvent.stopPropagation(e)
+          const cur = shipsRef.current.find(s => s.id === id)
+          onSelectRef.current(cur || ship)
+        })
+
+        // Hover: show tooltip temporarily
+        marker.on('mouseover', () => {
+          hoveredId.current = id
+          const tip = marker.getTooltip()
+          if (tip && !tip.options.permanent) {
+            marker.openTooltip()
+          }
+        })
+
+        marker.on('mouseout', () => {
+          hoveredId.current = null
+          const tip = marker.getTooltip()
+          if (tip && !tip.options.permanent) {
+            marker.closeTooltip()
+          }
+        })
+
         markers.current[id] = marker
       }
     })

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import socket from './socket'
 import useFleet from './hooks/useFleet'
 import MapView from './components/MapView'
@@ -81,10 +81,11 @@ function RoleSelector({ onJoin }) {
 }
 
 export default function App() {
-  const [session, setSession]           = useState(null)
-  const [selectedShip, setSelectedShip] = useState(null)
-  const [showWeather, setShowWeather]   = useState(false)
-  const [isPlayback, setIsPlayback]     = useState(false)
+  const [session, setSession]             = useState(null)
+  const [selectedShip, setSelectedShip]   = useState(null)
+  const [showWeather, setShowWeather]     = useState(false)
+  const [isPlayback, setIsPlayback]       = useState(false)
+  const [playbackShips, setPlaybackShips] = useState([])
   const [showAiAdvisor, setShowAiAdvisor] = useState(false)
   const fleet = useFleet()
 
@@ -97,8 +98,14 @@ export default function App() {
     setSession(null)
     setSelectedShip(null)
     setIsPlayback(false)
+    setPlaybackShips([])
     setShowAiAdvisor(false)
   }
+
+  // Callback for PlaybackBar to push interpolated ships
+  const handlePlaybackShipsChange = useCallback((ships) => {
+    setPlaybackShips(ships)
+  }, [])
 
   // Auto-select captain's ship
   useEffect(() => {
@@ -110,15 +117,22 @@ export default function App() {
 
   // Keep selectedShip in sync with live data
   useEffect(() => {
-    if (!selectedShip) return
+    if (!selectedShip || isPlayback) return
     const updated = fleet.ships.find(s => s.id === selectedShip.id)
     if (updated) setSelectedShip(updated)
-  }, [fleet.ships])
+  }, [fleet.ships, isPlayback])
+
+  // When leaving playback, clear playback ships
+  useEffect(() => {
+    if (!isPlayback) setPlaybackShips([])
+  }, [isPlayback])
 
   if (!session) return <RoleSelector onJoin={handleJoin} />
 
-  const displayShips = isPlayback && fleet.playbackShips.length > 0
-    ? fleet.playbackShips : fleet.interpolatedShips
+  // Choose which ships to display
+  const displayShips = isPlayback && playbackShips.length > 0
+    ? playbackShips
+    : fleet.interpolatedShips
 
   const unackedCritical = fleet.alerts.filter(
     a => !a.acknowledged && (a.severity === 'critical' || a.severity === 'high')
@@ -135,11 +149,11 @@ export default function App() {
         </div>
       )}
 
-      {/* FR40: Weather degraded banner */}
+      {/* Weather degraded banner */}
       {!fleet.weatherOk && (
         <div className="flex items-center justify-center py-1 text-xs font-bold tracking-widest uppercase flex-shrink-0"
              style={{ backgroundColor: '#78350f', color: '#fde68a' }}>
-          ⚠ WEATHER API UNAVAILABLE — using last known data, no fuel penalty applied
+          ⚠ WEATHER API UNAVAILABLE — using last known data
         </div>
       )}
 
@@ -156,7 +170,6 @@ export default function App() {
             : `Captain Bridge — ${SHIPS.find(s => s.id === session.shipId)?.name}`}
         </span>
 
-        {/* Live ship count */}
         <span className="text-xs font-mono" style={{ color: '#22d3ee' }}>
           {fleet.ships.filter(s => s.status !== 'arrived').length}/15 active
         </span>
@@ -164,7 +177,6 @@ export default function App() {
         <div className="ml-auto flex items-center gap-3">
           <WeatherToggle showWeather={showWeather} onToggle={() => setShowWeather(v => !v)} />
 
-          {/* AI Advisor button (Command only) */}
           {session.role === 'command' && (
             <button onClick={() => setShowAiAdvisor(v => !v)}
                     className="text-xs font-bold tracking-widest uppercase px-3 py-1 border transition-colors"
@@ -177,7 +189,6 @@ export default function App() {
             </button>
           )}
 
-          {/* Alert badge */}
           {unackedCritical > 0 && (
             <span className="text-xs font-bold px-2 py-0.5 rounded-full animate-pulse"
                   style={{ backgroundColor: '#ef4444', color: 'white' }}>
@@ -230,7 +241,6 @@ export default function App() {
             </div>
           )}
 
-          {/* AI Advisor panel (Command only) */}
           {session.role === 'command' && showAiAdvisor && (
             <div className="flex-shrink-0 border-t border-slate-800" style={{ height: selectedShip ? '240px' : '100%' }}>
               <AiAdvisor ships={fleet.ships} aiAdvice={fleet.aiAdvice} />
@@ -245,6 +255,7 @@ export default function App() {
           isPlayback={isPlayback}
           setIsPlayback={setIsPlayback}
           playbackData={fleet.playbackData}
+          onPlaybackShipsChange={handlePlaybackShipsChange}
         />
       )}
     </div>
