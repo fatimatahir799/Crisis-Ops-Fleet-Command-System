@@ -2,21 +2,23 @@
 @tailwind components;
 @tailwind utilities;
 
-@keyframes pulse-border {
-  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.6); }
-  50% { opacity: 0.7; box-shadow: 0 0 0 5px rgba(239, 68, 68, 0); }
+* { box-sizing: border-box; }
+
+body {
+  margin: 0; padding: 0;
+  font-family: 'Courier New', Courier, monospace;
+  background-color: #0a0f1e;
+  color: white;
+  overflow: hidden;
 }
 
-.alert-pulse {
-  animation: pulse-border 1.4s ease-in-out infinite;
-}
+::-webkit-scrollbar { width: 4px; }
+::-webkit-scrollbar-track { background: #080d1a; }
+::-webkit-scrollbar-thumb { background: #334155; border-radius: 2px; }
+::-webkit-scrollbar-thumb:hover { background: #475569; }
 
-* {
-  box-sizing: border-box;
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
 }
-
-html, body, #root {
-  height: 100%;
-  margin: 0;
-  padding: 0;
-}
+.animate-pulse { animation: pulse 1.5s ease-in-out infinite; }
