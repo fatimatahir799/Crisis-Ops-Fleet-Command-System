@@ -1,98 +1,190 @@
 import { createRequire } from 'module'
-import { findPath, pointInPolygon } from './router.js'
+import { findPath, pointInPolygon, haversineDistance } from './router.js'
 import { checkShipInZones } from './geofence.js'
 import { checkAllProximity } from './proximity.js'
-import { isAdverseWeather } from './weather.js'
-import { initDB, saveSnapshot, saveEvent } from './playback.js'
+import { isAdverseWeather, getAdverseWeatherZones } from './weather.js'
+import { initDB, saveSnapshot, saveEvent, getEvents } from './playback.js'
 
 const require = createRequire(import.meta.url)
-const fleet = require('./fleet.json')
+const fleetData = require('./fleet.json')
 
-// 1 knot = 0.514 m/s; 1 degree lat ≈ 111 000 m
-const KNOTS_TO_DEG_PER_SEC = 0.514 / 111000
+const KNOTS_TO_MS = 0.514444
+const KNOTS_TO_DEG_PER_SEC = KNOTS_TO_MS / 111000
 
-const navigableWater = fleet.navigableWater
-const ports = fleet.ports
+const navigableWater = fleetData.navigableWater
+const ports = fleetData.ports
 
-const ships = fleet.fleet.map(s => ({
-  ...s,
-  lat: s.position[0],
-  lng: s.position[1],
-  waypoints: [],
-  waypointIndex: 0,
-  weatherPenalty: false
-}))
+let io = null
+let tickCount = 0
+
+// ── Ship state ──────────────────────────────────────────────────────────────
+const ships = fleetData.fleet.map(s => {
+  const port = ports.find(p => p.id === s.destination)
+  return {
+    // Identity
+    id: s.shipId,
+    shipId: s.shipId,
+    name: s.name,
+    cargo: s.cargo,
+    // Position
+    lat: s.position[0],
+    lng: s.position[1],
+    heading: s.heading,
+    speed: s.speed,
+    // Destination
+    destination: s.destination,
+    destinationName: port?.name || s.destination,
+    // Fuel
+    fuel: s.fuel,
+    maxFuel: s.fuel,
+    fuelPct: 100,
+    insufficientFuel: false,
+    // Route
+    waypoints: [],
+    waypointIndex: 0,
+    // Status
+    status: 'normal',
+    weatherPenalty: false,
+    // Helpers
+    _lowFuelAlerted: false,
+    _distressActive: false,
+  }
+})
 
 const zones = []
 const alerts = []
 const activeBreaches = new Set()
-let io = null
-let tickCount = 0
+const proximityActive = new Set()
 
-function createAlert(shipId, type, severity, message) {
+// ── Alert factory ────────────────────────────────────────────────────────────
+let alertSeq = 0
+function createAlert(shipId, type, severity, message, extra = {}) {
   return {
-    id: `alert_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    id: `alert_${Date.now()}_${++alertSeq}`,
     shipId,
     type,
-    severity,
+    severity,      // 'critical' | 'high' | 'medium' | 'low'
     message,
     timestamp: Date.now(),
-    acknowledged: false
+    acknowledged: false,
+    predictive: false,
+    ...extra,
   }
 }
 
-function recomputeRoute(ship) {
+function pushAlert(alert) {
+  alerts.unshift(alert)
+  if (alerts.length > 200) alerts.splice(200)
+  if (io) io.emit('alert', alert)
+  saveEvent(alert.type, { alertId: alert.id, shipId: alert.shipId, message: alert.message })
+}
+
+// ── Routing ──────────────────────────────────────────────────────────────────
+function computeFuelFeasibility(ship, path) {
+  if (!path || path.length === 0) return
+  let totalDist = 0
+  let prev = { lat: ship.lat, lng: ship.lng }
+  for (const wp of path) {
+    totalDist += haversineDistance(prev.lat, prev.lng, wp.lat, wp.lng)
+    prev = wp
+  }
+  // fuel burn per meter at base rate
+  const fuelPerMeter = (ship.speed * 0.001) / (ship.speed * KNOTS_TO_MS)
+  const estimatedFuel = totalDist * fuelPerMeter * 1.15 // 15% buffer
+  ship.insufficientFuel = estimatedFuel > ship.fuel
+  if (ship.insufficientFuel && !ship._insuffFuelAlerted) {
+    ship._insuffFuelAlerted = true
+    pushAlert(createAlert(ship.id, 'fuel', 'medium',
+      `${ship.name}: insufficient fuel to reach ${ship.destinationName} (est. needs ${Math.round(estimatedFuel)}t, has ${Math.round(ship.fuel)}t)`))
+  }
+}
+
+async function recomputeRoute(ship) {
   const port = ports.find(p => p.id === ship.destination)
   if (!port) return
+
+  const adverseZones = await getAdverseWeatherZones()
   const path = findPath(
     ship.lat, ship.lng,
     port.position[0], port.position[1],
-    zones, navigableWater
+    zones, navigableWater, adverseZones
   )
-  ship.waypoints = path || []
-  ship.waypointIndex = 0
+
+  if (path && path.length > 0) {
+    ship.waypoints = path
+    ship.waypointIndex = 0
+    if (ship.status === 'stranded') ship.status = 'rerouting'
+    computeFuelFeasibility(ship, path)
+  } else {
+    ship.status = 'stranded'
+    pushAlert(createAlert(ship.id, 'geofence', 'critical',
+      `${ship.name} is STRANDED — no valid path to ${ship.destinationName}`))
+  }
 }
 
-function addZone(zone) {
+// ── Zone management ──────────────────────────────────────────────────────────
+async function addZone(zone) {
   zones.push(zone)
+  saveEvent('zone_created', { zoneId: zone.id, name: zone.name })
+
   for (const ship of ships) {
-    if (ship.status === 'arrived' || ship.status === 'stopped') continue
-    const blocked = ship.waypoints.some(wp =>
+    if (ship.status === 'arrived' || ship.status === 'out_of_fuel') continue
+
+    // FR7: ship already inside new zone
+    if (pointInPolygon([ship.lat, ship.lng], zone.coordinates)) {
+      pushAlert(createAlert(ship.id, 'geofence', 'high',
+        `${ship.name} is inside newly created restricted zone: ${zone.name}`))
+      ship.status = 'rerouting'
+      await recomputeRoute(ship)
+      continue
+    }
+
+    // FR11: zone intersects current path
+    const intersects = ship.waypoints.some(wp =>
       pointInPolygon([wp.lat, wp.lng], zone.coordinates)
     )
-    if (blocked) recomputeRoute(ship)
+    if (intersects) {
+      ship.status = 'rerouting'
+      await recomputeRoute(ship)
+    }
   }
 }
 
-function removeZone(id) {
+async function removeZone(id) {
   const idx = zones.findIndex(z => z.id === id)
-  if (idx !== -1) zones.splice(idx, 1)
+  if (idx !== -1) {
+    saveEvent('zone_deleted', { zoneId: zones[idx].id, name: zones[idx].name })
+    zones.splice(idx, 1)
+  }
   for (const ship of ships) {
     if (ship.status === 'arrived' || ship.status === 'stopped') continue
-    recomputeRoute(ship)
+    await recomputeRoute(ship)
   }
 }
 
-function issueDirective(shipId, directive) {
-  const ship = ships.find(s => s.shipId === shipId)
+// FR12: directive-driven reroute
+async function issueDirective(shipId, directive) {
+  const ship = ships.find(s => s.id === shipId || s.shipId === shipId)
   if (!ship) return
 
   if (directive.type === 'REROUTE') {
     const port = ports.find(p => p.id === directive.destinationPortId)
     if (port) {
       ship.destination = directive.destinationPortId
-      ship.destinationLat = port.position[0]
-      ship.destinationLng = port.position[1]
-      recomputeRoute(ship)
+      ship.destinationName = port.name
+      ship._insuffFuelAlerted = false
       ship.status = 'rerouting'
+      await recomputeRoute(ship)
     }
   } else if (directive.type === 'HOLD_POSITION') {
     ship.waypoints = []
     ship.waypointIndex = 0
     ship.status = 'stopped'
   } else if (directive.type === 'DIVERT_WAYPOINT') {
-    ship.waypoints.unshift(directive.waypoint)
+    const wp = { lat: directive.waypoint.lat, lng: directive.waypoint.lng }
+    ship.waypoints = [wp, ...ship.waypoints.slice(ship.waypointIndex)]
     ship.waypointIndex = 0
+    ship.status = 'rerouting'
   }
 }
 
@@ -100,17 +192,57 @@ function getFleetState() {
   return { ships, zones, alerts }
 }
 
-function getAlerts() {
-  return alerts
+// ── Predictive alerts (BR3) ──────────────────────────────────────────────────
+const predictiveAlertCooldown = new Map()
+
+function runPredictiveAlerts() {
+  const now = Date.now()
+  const WARN_WINDOW_SEC = 180 // 3 minutes
+
+  for (const ship of ships) {
+    if (ship.status === 'arrived' || ship.status === 'stopped' || ship.status === 'out_of_fuel') continue
+
+    // Zone entry prediction
+    for (const zone of zones) {
+      const key = `predict_zone_${ship.id}_${zone.id}`
+      if (predictiveAlertCooldown.get(key) > now) continue
+
+      // Project ship position WARN_WINDOW_SEC seconds ahead
+      const stepDeg = ship.speed * KNOTS_TO_DEG_PER_SEC * WARN_WINDOW_SEC
+      const headingRad = (ship.heading * Math.PI) / 180
+      const futLat = ship.lat + Math.cos(headingRad) * stepDeg
+      const futLng = ship.lng + Math.sin(headingRad) * stepDeg
+
+      if (pointInPolygon([futLat, futLng], zone.coordinates) &&
+          !pointInPolygon([ship.lat, ship.lng], zone.coordinates)) {
+        predictiveAlertCooldown.set(key, now + 120000)
+        const a = createAlert(ship.id, 'geofence', 'medium',
+          `PREDICTIVE: ${ship.name} will enter zone "${zone.name}" in ~${WARN_WINDOW_SEC / 60} min`,
+          { predictive: true })
+        pushAlert(a)
+      }
+    }
+
+    // Fuel exhaustion prediction
+    const fuelKey = `predict_fuel_${ship.id}`
+    if (!(predictiveAlertCooldown.get(fuelKey) > now) && ship.insufficientFuel && !ship._distressActive) {
+      predictiveAlertCooldown.set(fuelKey, now + 300000)
+      pushAlert(createAlert(ship.id, 'fuel', 'high',
+        `PREDICTIVE: ${ship.name} will run out of fuel before reaching ${ship.destinationName}`,
+        { predictive: true }))
+    }
+  }
 }
 
+// ── Main simulation loop ─────────────────────────────────────────────────────
 function startSimulator(ioInstance) {
   io = ioInstance
   initDB()
 
-  for (const ship of ships) {
-    recomputeRoute(ship)
-  }
+  // Initialize routes for all ships
+  Promise.all(ships.map(ship => recomputeRoute(ship))).then(() => {
+    ships.forEach(s => { if (s.status !== 'stranded') s.status = 'normal' })
+  })
 
   setInterval(async () => {
     tickCount++
@@ -118,75 +250,94 @@ function startSimulator(ioInstance) {
     for (const ship of ships) {
       if (ship.status === 'arrived' || ship.status === 'out_of_fuel') continue
 
-      ship.weatherPenalty = await isAdverseWeather(ship.lat, ship.lng)
+      // FR37: Adverse weather check
+      ship.weatherPenalty = await isAdverseWeather(ship.lat, ship.lng).catch(() => false)
 
-      const fuelBurn = ship.speed * 0.000001 * (ship.weatherPenalty ? 1.3 : 1.0)
+      // FR4: Fuel consumption
+      const fuelBurn = ship.speed * 0.001 * (ship.weatherPenalty ? 1.3 : 1.0)
       ship.fuel = Math.max(0, ship.fuel - fuelBurn)
-      if (ship.fuel <= 0.02) {
+      ship.fuelPct = ship.maxFuel > 0 ? (ship.fuel / ship.maxFuel) * 100 : 0
+
+      // FR5: Out of fuel
+      if (ship.fuel <= 0) {
         ship.status = 'out_of_fuel'
-        const alert = createAlert(ship.shipId, 'fuel', 'critical', `${ship.name} has run out of fuel`)
-        alerts.push(alert)
-        saveEvent('out_of_fuel', { shipId: ship.shipId })
-        io.emit('alert', alert)
+        pushAlert(createAlert(ship.id, 'fuel', 'critical', `${ship.name} has run out of fuel and stopped`))
+        saveEvent('out_of_fuel', { shipId: ship.id })
         continue
+      }
+
+      // Low fuel warning (20%)
+      if (ship.fuelPct < 20 && !ship._lowFuelAlerted) {
+        ship._lowFuelAlerted = true
+        pushAlert(createAlert(ship.id, 'fuel', 'high',
+          `${ship.name} fuel critical: ${Math.round(ship.fuelPct)}%`))
       }
 
       if (ship.status === 'stopped') continue
 
+      // FR3: Position advancement along waypoints
       if (ship.waypoints.length > 0 && ship.waypointIndex < ship.waypoints.length) {
-        const waypoint = ship.waypoints[ship.waypointIndex]
-        const dx = waypoint.lng - ship.lng
-        const dy = waypoint.lat - ship.lat
+        const wp = ship.waypoints[ship.waypointIndex]
+        const dx = wp.lng - ship.lng
+        const dy = wp.lat - ship.lat
         const dist = Math.sqrt(dx * dx + dy * dy)
 
-        if (dist < 0.02) {
+        if (dist < 0.015) {
           ship.waypointIndex++
           if (ship.waypointIndex >= ship.waypoints.length) {
             ship.status = 'arrived'
+            pushAlert(createAlert(ship.id, 'navigation', 'low',
+              `${ship.name} arrived at ${ship.destinationName}`))
+            saveEvent('arrived', { shipId: ship.id, port: ship.destination })
           }
         } else {
           const step = ship.speed * KNOTS_TO_DEG_PER_SEC
           ship.lat += (dy / dist) * step
           ship.lng += (dx / dist) * step
           ship.heading = ((Math.atan2(dx, dy) * 180) / Math.PI + 360) % 360
+          // Normalize status after rerouting has started moving
+          if (ship.status === 'rerouting' && ship.waypointIndex > 1) {
+            ship.status = 'normal'
+          }
         }
       }
 
+      // FR2: Geofence check on every tick
       const breachedZone = checkShipInZones(ship, zones)
       if (breachedZone) {
-        const key = `${ship.shipId}_${breachedZone.id}`
+        const key = `${ship.id}_${breachedZone.id}`
         if (!activeBreaches.has(key)) {
           activeBreaches.add(key)
-          const alert = createAlert(
-            ship.shipId, 'security', 'high',
-            `${ship.name} entered restricted zone: ${breachedZone.name}`
-          )
-          alerts.push(alert)
-          saveEvent('geofence_breach', { shipId: ship.shipId, zoneId: breachedZone.id })
-          io.emit('alert', alert)
+          pushAlert(createAlert(ship.id, 'geofence', 'high',
+            `${ship.name} entered restricted zone: ${breachedZone.name}`))
+          saveEvent('geofence_breach', { shipId: ship.id, zoneId: breachedZone.id })
+          ship.status = 'rerouting'
+          recomputeRoute(ship)
         }
       } else {
         for (const key of [...activeBreaches]) {
-          if (key.startsWith(`${ship.shipId}_`)) activeBreaches.delete(key)
+          if (key.startsWith(`${ship.id}_`)) activeBreaches.delete(key)
         }
       }
     }
 
-    const proximityWarnings = checkAllProximity(ships)
+    // FR29: Proximity warnings for all 105 pairs
+    const proximityWarnings = checkAllProximity(ships, proximityActive)
     for (const { ship1, ship2, distance } of proximityWarnings) {
-      const alert = createAlert(
-        ship1.shipId, 'collision', 'critical',
-        `Proximity warning: ${ship1.name} and ${ship2.name} are ${Math.round(distance)}m apart`
-      )
-      alerts.push(alert)
-      saveEvent('proximity_warning', { ship1: ship1.shipId, ship2: ship2.shipId, distance })
-      io.emit('alert', alert)
+      pushAlert(createAlert(ship1.id, 'proximity', 'critical',
+        `⚠ COLLISION RISK: ${ship1.name} & ${ship2.name} are ${Math.round(distance)}m apart`,
+        { ship2Id: ship2.id }))
+      saveEvent('proximity_warning', { ship1: ship1.id, ship2: ship2.id, distance: Math.round(distance) })
     }
 
-    if (tickCount % 30 === 0) saveSnapshot(ships)
+    // BR3: Predictive alerts every 10 ticks
+    if (tickCount % 10 === 0) runPredictiveAlerts()
+
+    // Save snapshot every 30 ticks (30 seconds at 1 Hz)
+    if (tickCount % 30 === 0) saveSnapshot(ships, zones)
 
     io.emit('fleet_update', ships)
   }, 1000)
 }
 
-export { startSimulator, getFleetState, addZone, removeZone, issueDirective, getAlerts }
+export { startSimulator, getFleetState, addZone, removeZone, issueDirective }

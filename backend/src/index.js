@@ -4,7 +4,7 @@ import { Server } from 'socket.io'
 import cors from 'cors'
 import { config } from 'dotenv'
 import { startSimulator, getFleetState, addZone, removeZone, issueDirective } from './simulator.js'
-import { parseDistressMessage } from './ai.js'
+import { parseDistressMessage, getFleetAdvisorSuggestion } from './ai.js'
 import { getHistory } from './playback.js'
 import { getWeatherGrid } from './weather.js'
 
@@ -14,96 +14,205 @@ const app = express()
 const httpServer = createServer(app)
 
 const io = new Server(httpServer, {
-  cors: { origin: '*', methods: ['GET', 'POST'] }
+  cors: { origin: '*', methods: ['GET', 'POST'] },
+  pingTimeout: 60000,
+  pingInterval: 25000,
 })
 
 app.use(cors({ origin: '*' }))
 app.use(express.json())
 
-const pendingDirectives = new Map()
+// Health check
+app.get('/health', (_req, res) => res.json({ ok: true, ts: Date.now() }))
 
+// REST fallback for fleet state (used by reconnecting clients)
+app.get('/api/fleet', (_req, res) => {
+  const state = getFleetState()
+  res.json(state)
+})
+
+// ── Socket.IO ────────────────────────────────────────────────────────────────
 io.on('connection', (socket) => {
-  console.log('client connected', socket.id)
+  console.log('[WS] client connected:', socket.id)
 
+  // FR20: On join, send full snapshot immediately
   socket.on('join', (data) => {
     socket.data.role   = data.role
     socket.data.shipId = data.shipId ?? null
     const state = getFleetState()
-    socket.emit('fleet_update',    state.ships)
-    socket.emit('zone_update',     state.zones)
-    socket.emit('initial_alerts',  state.alerts)
-    console.log(`${socket.id} joined as ${data.role}${data.shipId ? ' / ' + data.shipId : ''}`)
+    socket.emit('fleet_update',   state.ships)
+    socket.emit('zone_update',    state.zones)
+    socket.emit('initial_alerts', state.alerts)
+    // FR40: send weather status
+    socket.emit('weather_status', { ok: true })
+    console.log(`[WS] ${socket.id} joined as ${data.role}${data.shipId ? ' → ' + data.shipId : ''}`)
   })
 
-  socket.on('draw_zone', (data) => {
-    const zone = { id: Date.now().toString(), ...data }
-    addZone(zone)
+  // FR18: Zone drawing (Command only)
+  socket.on('draw_zone', async (data) => {
+    if (socket.data.role !== 'command') return
+    const zone = {
+      id: `zone_${Date.now()}`,
+      name: data.name || `Zone-${new Date().toLocaleTimeString('en-US', { hour12: false })}`,
+      coordinates: data.coordinates,
+      createdAt: Date.now(),
+    }
+    await addZone(zone)
     io.emit('zone_update', getFleetState().zones)
   })
 
-  socket.on('delete_zone', (data) => {
-    removeZone(data.zoneId)
+  socket.on('delete_zone', async (data) => {
+    if (socket.data.role !== 'command') return
+    await removeZone(data.zoneId)
     io.emit('zone_update', getFleetState().zones)
   })
 
+  // FR25: Directive issuance
   socket.on('issue_directive', (data) => {
-    pendingDirectives.set(data.directive.id, data)
+    if (socket.data.role !== 'command') return
+    // data = { shipId, directive: { id, type, destinationPortId?, waypoint? } }
+    // Deliver to that ship's captain socket(s)
+    let delivered = false
     io.sockets.sockets.forEach((s) => {
       if (s.data.role === 'captain' && s.data.shipId === data.shipId) {
         s.emit('incoming_directive', data.directive)
+        delivered = true
       }
     })
+    // Also notify all command sockets that directive was issued
+    io.emit('directive_issued', { ...data, delivered, ts: Date.now() })
   })
 
+  // FR26: Captain response
   socket.on('captain_response', async (data) => {
+    // data = { shipId, directive, response: 'ACCEPT'|'ESCALATE_DISTRESS', distressMessage? }
     let distressData = null
 
     if (data.response === 'ACCEPT') {
-      issueDirective(data.shipId, data.directive)
+      await issueDirective(data.shipId, data.directive)
     } else if (data.response === 'ESCALATE_DISTRESS') {
-      distressData = await parseDistressMessage(data.distressMessage)
+      // Mark ship as distressed
+      const state = getFleetState()
+      const ship = state.ships.find(s => s.id === data.shipId || s.shipId === data.shipId)
+      if (ship) {
+        ship.status = 'distressed'
+        ship._distressActive = true
+      }
+
+      // FR33: AI extraction
+      distressData = await parseDistressMessage(data.distressMessage || 'Distress — details unavailable')
+
       const alert = {
         id: `alert_${Date.now()}_distress`,
         shipId: data.shipId,
-        type: distressData.issueType,
-        severity: 'critical',
+        type: 'distress',
+        severity: distressData.severity?.toLowerCase() || 'high',
         message: distressData.summary,
         timestamp: Date.now(),
         acknowledged: false,
-        distressData
+        predictive: false,
+        distressData,
+        originalMessage: data.distressMessage,
       }
-      getFleetState().alerts.push(alert)
+      state.alerts.unshift(alert)
       io.emit('alert', alert)
     }
 
-    io.emit('directive_response', { ...data, distressData })
+    // FR27: broadcast response to ALL clients
+    io.emit('directive_response', {
+      shipId: data.shipId,
+      directive: data.directive,
+      response: data.response,
+      distressData,
+      ts: Date.now(),
+    })
   })
 
+  // Spontaneous distress (no directive in progress)
+  socket.on('distress_signal', async (data) => {
+    const distressData = await parseDistressMessage(data.message || 'Distress signal')
+    const state = getFleetState()
+    const ship = state.ships.find(s => s.id === data.shipId || s.shipId === data.shipId)
+    if (ship) { ship.status = 'distressed'; ship._distressActive = true }
+
+    const alert = {
+      id: `alert_${Date.now()}_distress`,
+      shipId: data.shipId,
+      type: 'distress',
+      severity: distressData.severity?.toLowerCase() || 'high',
+      message: distressData.summary,
+      timestamp: Date.now(),
+      acknowledged: false,
+      predictive: false,
+      distressData,
+      originalMessage: data.message,
+    }
+    state.alerts.unshift(alert)
+    io.emit('alert', alert)
+  })
+
+  // FR31: Alert acknowledgment
   socket.on('acknowledge_alert', (data) => {
-    const alert = getFleetState().alerts.find(a => a.id === data.alertId)
+    const state = getFleetState()
+    const alert = state.alerts.find(a => a.id === data.alertId)
     if (alert) alert.acknowledged = true
     io.emit('alert_acknowledged', { alertId: data.alertId })
   })
 
+  // FR42: Playback request
   socket.on('request_playback', (data) => {
-    const result = getHistory(data.fromTimestamp, data.toTimestamp)
+    const fromTs = data.fromTimestamp ?? data.from ?? (Date.now() - 3600000)
+    const toTs   = data.toTimestamp   ?? data.to   ?? Date.now()
+    const result = getHistory(fromTs, toTs)
     socket.emit('playback_data', result)
   })
 
+  // BR4: AI fleet advisor
+  socket.on('request_ai_advice', async () => {
+    if (socket.data.role !== 'command') return
+    try {
+      const state = getFleetState()
+      const suggestion = await getFleetAdvisorSuggestion(state.ships, state.zones, state.alerts)
+      socket.emit('ai_advice', suggestion)
+    } catch (err) {
+      console.error('AI advisor error:', err.message)
+    }
+  })
+
+  // BR2: Ship-to-ship assistance
+  socket.on('request_assistance', (data) => {
+    // data = { fromShipId, toShipId, assistanceType }
+    io.sockets.sockets.forEach((s) => {
+      if (s.data.role === 'captain' && s.data.shipId === data.toShipId) {
+        s.emit('assistance_request', data)
+      }
+    })
+    io.emit('assistance_broadcast', data)
+  })
+
+  socket.on('assistance_response', (data) => {
+    io.emit('assistance_response_broadcast', data)
+  })
+
   socket.on('disconnect', () => {
-    console.log('client disconnected', socket.id)
+    console.log('[WS] client disconnected:', socket.id)
   })
 })
 
 startSimulator(io)
 
-// Emit weather grid every 5 minutes
+// Weather broadcast every 5 minutes
+let weatherOk = true
 async function broadcastWeather() {
   try {
     const grid = await getWeatherGrid()
+    weatherOk = true
     io.emit('weather_update', grid)
+    io.emit('weather_status', { ok: true, ts: Date.now() })
   } catch (err) {
-    console.error('Weather broadcast failed:', err.message)
+    weatherOk = false
+    console.error('[Weather] broadcast failed:', err.message)
+    io.emit('weather_status', { ok: false, error: err.message, ts: Date.now() })
   }
 }
 broadcastWeather()
@@ -111,5 +220,5 @@ setInterval(broadcastWeather, 5 * 60 * 1000)
 
 const PORT = process.env.PORT || 3001
 httpServer.listen(PORT, () => {
-  console.log(`CRISIS OPS backend running on port ${PORT}`)
+  console.log(`✅ CRISIS OPS backend running on port ${PORT}`)
 })

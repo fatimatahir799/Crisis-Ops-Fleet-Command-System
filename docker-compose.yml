@@ -8,8 +8,10 @@ services:
     env_file:
       - .env
     environment:
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
       - PORT=3001
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
 
   frontend:
     build: ./frontend
@@ -17,3 +19,4 @@ services:
       - "5173:80"
     depends_on:
       - backend
+    restart: unless-stopped

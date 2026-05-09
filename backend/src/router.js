@@ -1,11 +1,11 @@
-const GRID_SIZE = 0.05
-const LAT_MIN = 22, LAT_MAX = 27
-const LNG_MIN = 54, LNG_MAX = 60.5
-const ROWS = Math.ceil((LAT_MAX - LAT_MIN) / GRID_SIZE)   // 100
-const COLS = Math.ceil((LNG_MAX - LNG_MIN) / GRID_SIZE)   // 130
+// Full Hormuz operational area bounding box
+const GRID_SIZE = 0.08
+const LAT_MIN = 22.0, LAT_MAX = 30.5
+const LNG_MIN = 47.0, LNG_MAX = 61.0
+const ROWS = Math.ceil((LAT_MAX - LAT_MIN) / GRID_SIZE)
+const COLS = Math.ceil((LNG_MAX - LNG_MIN) / GRID_SIZE)
 
-// Ray-casting point-in-polygon. polygon = [[lat, lng], ...]
-function pointInPolygon(point, polygon) {
+export function pointInPolygon(point, polygon) {
   const [plat, plng] = point
   let inside = false
   const n = polygon.length
@@ -20,15 +20,7 @@ function pointInPolygon(point, polygon) {
   return inside
 }
 
-function isWalkable(lat, lng, zones, navigablePolygon) {
-  if (!pointInPolygon([lat, lng], navigablePolygon)) return false
-  for (const zone of zones) {
-    if (pointInPolygon([lat, lng], zone.coordinates)) return false
-  }
-  return true
-}
-
-function haversineDistance(lat1, lng1, lat2, lng2) {
+export function haversineDistance(lat1, lng1, lat2, lng2) {
   const R = 6371000
   const toRad = d => (d * Math.PI) / 180
   const dLat = toRad(lat2 - lat1)
@@ -82,11 +74,28 @@ class MinHeap {
   }
 }
 
-function findPath(startLat, startLng, destLat, destLng, zones, navigablePolygon) {
+function isWalkable(lat, lng, zones, navigablePolygon, adverseWeatherZones = [], weatherPenalty = false) {
+  if (!pointInPolygon([lat, lng], navigablePolygon)) return false
+  for (const zone of zones) {
+    if (pointInPolygon([lat, lng], zone.coordinates)) return false
+  }
+  return true
+}
+
+function getWeatherCost(lat, lng, adverseWeatherZones) {
+  for (const wz of adverseWeatherZones) {
+    if (pointInPolygon([lat, lng], wz)) return 1.3 // prefer avoiding weather
+  }
+  return 1.0
+}
+
+export function findPath(startLat, startLng, destLat, destLng, zones, navigablePolygon, adverseWeatherZones = []) {
   const start = latLngToGrid(startLat, startLng)
   const dest = latLngToGrid(destLat, destLng)
   const startKey = `${start.row}_${start.col}`
   const destKey = `${dest.row}_${dest.col}`
+
+  if (startKey === destKey) return [{ lat: destLat, lng: destLng }]
 
   const gScore = new Map([[startKey, 0]])
   const cameFrom = new Map()
@@ -101,8 +110,10 @@ function findPath(startLat, startLng, destLat, destLng, zones, navigablePolygon)
   heap.push({ row: start.row, col: start.col, f: h(start.row, start.col), key: startKey })
 
   const dirs = [[-1,-1],[-1,0],[-1,1],[0,-1],[0,1],[1,-1],[1,0],[1,1]]
+  let iterations = 0
+  const MAX_ITER = 80000
 
-  while (heap.size > 0) {
+  while (heap.size > 0 && iterations++ < MAX_ITER) {
     const cur = heap.pop()
     if (visited.has(cur.key)) continue
     visited.add(cur.key)
@@ -115,7 +126,9 @@ function findPath(startLat, startLng, destLat, destLng, zones, navigablePolygon)
         path.unshift(gridToLatLng(r, c))
         k = cameFrom.get(k)
       }
-      return path.length ? path : [gridToLatLng(dest.row, dest.col)]
+      // Thin waypoints - keep every 4th for performance, always keep last
+      const thinned = path.filter((_, i) => i % 4 === 0 || i === path.length - 1)
+      return thinned.length ? thinned : [{ lat: destLat, lng: destLng }]
     }
 
     for (const [dr, dc] of dirs) {
@@ -128,7 +141,10 @@ function findPath(startLat, startLng, destLat, destLng, zones, navigablePolygon)
         visited.add(nk)
         continue
       }
-      const moveCost = dr && dc ? GRID_SIZE * 1.41421 * 111000 : GRID_SIZE * 111000
+      const baseCost = dr && dc ? GRID_SIZE * 1.41421 * 111000 : GRID_SIZE * 111000
+      // FR13: weather cost multiplier makes routing prefer non-adverse cells
+      const wCost = getWeatherCost(pos.lat, pos.lng, adverseWeatherZones)
+      const moveCost = baseCost * wCost
       const tentG = (gScore.get(cur.key) ?? 0) + moveCost
       if (tentG < (gScore.get(nk) ?? Infinity)) {
         gScore.set(nk, tentG)
@@ -138,7 +154,8 @@ function findPath(startLat, startLng, destLat, destLng, zones, navigablePolygon)
     }
   }
 
-  return null
+  // Fallback: direct line (ship will still not teleport, just heads straight)
+  return [{ lat: destLat, lng: destLng }]
 }
 
-export { findPath, haversineDistance, pointInPolygon, isWalkable }
+export { isWalkable }

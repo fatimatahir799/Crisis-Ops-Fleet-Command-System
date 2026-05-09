@@ -1,7 +1,6 @@
 {
   "name": "crisis-ops-backend",
   "version": "1.0.0",
-  "description": "CRISIS OPS backend — Express + Socket.IO fleet command server",
   "type": "module",
   "main": "src/index.js",
   "scripts": {
@@ -10,10 +9,10 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.36.0",
+    "@google/generative-ai": "^0.24.1",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
-    "node-fetch": "^3.3.2",
     "socket.io": "^4.7.5"
   },
   "devDependencies": {
