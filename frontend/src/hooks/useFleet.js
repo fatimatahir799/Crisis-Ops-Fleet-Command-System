@@ -2,27 +2,27 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import socket from '../socket'
 
 export default function useFleet() {
-  const [ships, setShips]                     = useState([])
-  const [zones, setZones]                     = useState([])
-  const [alerts, setAlerts]                   = useState([])
-  const [weatherGrid, setWeatherGrid]         = useState([])
-  const [weatherOk, setWeatherOk]             = useState(true)
+  const [ships, setShips]                       = useState([])
+  const [zones, setZones]                       = useState([])
+  const [alerts, setAlerts]                     = useState([])
+  const [weatherGrid, setWeatherGrid]           = useState([])
+  const [weatherOk, setWeatherOk]               = useState(true)
   const [pendingDirective, setPendingDirective] = useState(null)
   const [directiveResponse, setDirectiveResponse] = useState(null)
-  const [playbackData, setPlaybackData]       = useState(null)
-  const [playbackShips, setPlaybackShips]     = useState([])
+  const [playbackData, setPlaybackData]         = useState(null)
   const [interpolatedShips, setInterpolatedShips] = useState([])
-  const [aiAdvice, setAiAdvice]               = useState(null)
+  const [aiAdvice, setAiAdvice]                 = useState(null)
   const [assistanceRequest, setAssistanceRequest] = useState(null)
 
-  const prevShipsRef   = useRef([])
-  const curShipsRef    = useRef([])
-  const updateTimeRef  = useRef(Date.now())
-  const rafRef         = useRef(null)
+  const prevShipsRef    = useRef([])
+  const curShipsRef     = useRef([])
+  const updateTimeRef   = useRef(Date.now())
+  const rafRef          = useRef(null)
   const UPDATE_INTERVAL = 1000
 
   const lerp = (a, b, t) => a + (b - a) * t
 
+  // Smooth interpolation between server ticks (runs at 60fps)
   const interpolate = useCallback(() => {
     const elapsed = Date.now() - updateTimeRef.current
     const t = Math.min(elapsed / UPDATE_INTERVAL, 1)
@@ -32,8 +32,12 @@ export default function useFleet() {
 
     const result = curShipsRef.current.map(ship => {
       const p = prevMap[ship.id]
-      if (!p) return ship
-      return { ...ship, lat: lerp(p.lat, ship.lat, t), lng: lerp(p.lng, ship.lng, t) }
+      if (!p || ship.status === 'arrived' || ship.status === 'stopped' || ship.status === 'out_of_fuel') return ship
+      return {
+        ...ship,
+        lat: lerp(p.lat, ship.lat, t),
+        lng: lerp(p.lng, ship.lng, t),
+      }
     })
 
     setInterpolatedShips(result)
@@ -52,30 +56,24 @@ export default function useFleet() {
 
     const onFleetUpdate = (data) => {
       const norm = data.map(normalize)
-      prevShipsRef.current = curShipsRef.current
-      curShipsRef.current  = norm
+      prevShipsRef.current  = curShipsRef.current.length > 0 ? curShipsRef.current : norm
+      curShipsRef.current   = norm
       updateTimeRef.current = Date.now()
       setShips(norm)
     }
 
-    const onZoneUpdate  = (data) => setZones(data)
-    const onAlert       = (alert) => setAlerts(prev => [alert, ...prev].slice(0, 200))
-    const onInitAlerts  = (data)  => setAlerts(Array.isArray(data) ? data.slice(0, 200) : [])
-    const onAlertAck    = ({ alertId }) =>
+    const onZoneUpdate    = (data) => setZones(data)
+    const onAlert         = (alert) => setAlerts(prev => [alert, ...prev].slice(0, 200))
+    const onInitAlerts    = (data) => setAlerts(Array.isArray(data) ? data.slice(0, 200) : [])
+    const onAlertAck      = ({ alertId }) =>
       setAlerts(prev => prev.map(a => a.id === alertId ? { ...a, acknowledged: true } : a))
-    const onDirResponse = (data) => setDirectiveResponse(data)
-    const onWeatherUpd  = (data) => setWeatherGrid(Array.isArray(data) ? data : [])
-    const onWeatherStat = (data) => setWeatherOk(data.ok)
-    const onPlayback    = (data) => {
-      setPlaybackData(data)
-      if (data?.snapshots?.length > 0) {
-        const snap = data.snapshots[data.snapshots.length - 1]
-        if (snap?.fleet) setPlaybackShips(snap.fleet.map(normalize))
-      }
-    }
-    const onIncomingDir = (data) => setPendingDirective(data)
-    const onAiAdvice    = (data) => setAiAdvice(data)
-    const onAssistReq   = (data) => setAssistanceRequest(data)
+    const onDirResponse   = (data) => setDirectiveResponse(data)
+    const onWeatherUpd    = (data) => setWeatherGrid(Array.isArray(data) ? data : [])
+    const onWeatherStat   = (data) => setWeatherOk(data.ok)
+    const onPlayback      = (data) => setPlaybackData(data)
+    const onIncomingDir   = (data) => setPendingDirective(data)
+    const onAiAdvice      = (data) => setAiAdvice(data)
+    const onAssistReq     = (data) => setAssistanceRequest(data)
 
     socket.on('fleet_update',        onFleetUpdate)
     socket.on('zone_update',         onZoneUpdate)
@@ -107,9 +105,16 @@ export default function useFleet() {
   }, [])
 
   return {
-    ships, interpolatedShips, playbackShips,
-    zones, alerts, weatherGrid, weatherOk,
-    pendingDirective, directiveResponse,
-    playbackData, aiAdvice, assistanceRequest,
+    ships,
+    interpolatedShips,
+    zones,
+    alerts,
+    weatherGrid,
+    weatherOk,
+    pendingDirective,
+    directiveResponse,
+    playbackData,
+    aiAdvice,
+    assistanceRequest,
   }
 }
