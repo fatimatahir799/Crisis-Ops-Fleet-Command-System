@@ -1,12 +1,12 @@
 # CRISIS OPS — Maritime Fleet Command System
 
-Code Rush Web Dev Track submission — FAST-NU Lahore
+Code Rush Web Dev Track Competition — FAST-NU Lahore
 
 ## Quick Start
 
 ```bash
 cp .env.example .env
-# Add your ANTHROPIC_API_KEY to .env
+# Add your GEMINI_KEY to .env
 docker compose up
 ```
 
@@ -16,7 +16,7 @@ Open: http://localhost:5173
 
 | Variable | Required | Description |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | Yes | Anthropic API key for AI distress parsing & fleet advisor |
+| `GEMINI_KEY` | Yes | GEMINI API key for AI distress parsing & fleet advisor |
 | `PORT` | No | Backend port (default: 3001) |
 
 ## Architecture
@@ -26,7 +26,7 @@ Open: http://localhost:5173
 - **Simulator**: 1 Hz tick advancing 15 ships with A* routing
 - **AI**: Claude claude-haiku-4-5-20251001 for distress parsing and fleet advice
 - **Weather**: Open-Meteo free API (graceful degradation if unavailable)
-- **Playback**: File-based snapshots every 30s, 1-hour retention
+- **Playback**: snapshots every 30s, 1-hour retention
 
 ## Documented Assumptions
 
@@ -36,4 +36,4 @@ Open: http://localhost:5173
 4. A* grid resolution = 0.08 degrees. Path waypoints thinned every 4th point.
 5. Proximity cooldown = 60s per pair to avoid alert flooding.
 6. Playback uses file-based JSON snapshots (no external database required).
-7. If ANTHROPIC_API_KEY is missing, AI features return a sensible fallback.
+7. If GEMINI_KEY is missing, AI features return a sensible fallback.
